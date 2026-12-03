@@ -1,0 +1,3 @@
+[console_scripts]
+draft-client = client.cli_demo:main
+draft-relay = server.main:app
