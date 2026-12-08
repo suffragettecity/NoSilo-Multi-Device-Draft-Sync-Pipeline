@@ -201,8 +201,8 @@ class Relay:
                 await self._send(a, d, frame)
 
 
-
 # ----------------------------------------------- FastAPI
+
 
 class _WSConn:
     def __init__(self, ws: WebSocket) -> None:
@@ -215,3 +215,81 @@ class _WSConn:
 
     async def close(self, code: int = 1000) -> None:
         await self.ws.close(code)
+
+def create_app(redis_url: str | None = None, *, ttl_s: int | None = None, sweep_every_s: float = 60.0) -> FastAPI:
+    redis_url = redis_url or os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    ttl_s = ttl_s or int(os.environ.get("QUEUE_TTL_S", DEFAULT_TTL_S))
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        redis = make_redis(redis_url)
+        relay = Relay(QueueStore(redis, ttl_s=ttl_s))
+        app.state.relay = relay
+
+        async def sweeper() -> None:
+            while True:
+                await asyncio.sleep(sweep_every_s)
+                with contextlib.suppress(Exception):
+                    relay.metrics["swept"] += await relay.store.sweep()
+
+        task = asyncio.create_task(sweeper())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(Exception):
+                await redis.aclose()
+
+    app = FastAPI(title="e2ee-draft-sync relay", lifespan=lifespan)
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        await app.state.relay.store.r.ping()
+        return {"ok": True}
+
+    @app.get("/metrics")
+    async def metrics() -> dict[str, Any]:
+        relay: Relay = app.state.relay
+        return {"online": len(relay.conns), **relay.metrics}
+
+    @app.websocket("/ws/{account_id}/{device_id}")
+    async def ws_endpoint(ws: WebSocket, account_id: str, device_id: str) -> None:
+        # NOTE: production would authenticate here. See docs/ARCHITECTURE.md.
+        relay: Relay = app.state.relay
+        await ws.accept()
+        conn = _WSConn(ws)
+        try:
+            hello = await asyncio.wait_for(ws.receive_json(), timeout=10)
+            if hello.get("type") != "hello" or not isinstance(hello.get("public_key"), str):
+                await ws.send_json({"type": "error", "code": "bad_hello", "detail": "expected hello"})
+                await ws.close(4002)
+                return
+            await relay.connect(account_id, device_id, hello["public_key"], conn)
+            while True:
+                raw = await ws.receive_text()
+                if len(raw) > MAX_FRAME_BYTES:
+                    raise ProtocolError("frame_too_large", f"max {MAX_FRAME_BYTES} bytes")
+                try:
+                    await relay.handle(account_id, device_id, json.loads(raw))
+                except ProtocolError as e:
+                    if e.code == "frame_too_large":
+                        raise
+                    await conn.send_json({"type": "error", "code": e.code, "detail": e.detail})
+        except ProtocolError as e:
+            with contextlib.suppress(Exception):
+                await conn.send_json({"type": "error", "code": e.code, "detail": e.detail})
+                await ws.close(4001)
+        except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
+            pass
+        finally:
+            await relay.disconnect(account_id, device_id, conn)
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("server.main:app", host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
